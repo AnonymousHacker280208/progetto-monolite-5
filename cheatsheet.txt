@@ -1,0 +1,198 @@
+================================================================================
+   __  __  ___  _   _  ___  _     ___ _____ _____ ____  
+
+  |  \/  |/ _ \| \ | |/ _ \| |   |_ _|_   _| ____| ___| 
+  | |\/| | | | |  \| | | | | |    | |  | | |  _| |___ \ 
+  | |  | | |_| | |\  | |_| | |___ | |  | | | |___ ___) |
+  |_|  |_|\___/|_| \_|\___/|_____|___| |_| |_____|____/ 
+                                                        
+  [ CLASSIFICAZIONE: OMEGA // MANUALE TECNICO DI CAMPO ]
+  [ TARGET: RASPBERRY PI 5 (ARM64 - 8GB RAM // SD 128GB) ]
+================================================================================
+
+> REGOLA D'ORO: Spegni sempre il nodo con 'sudo shutdown -h now'.
+> Mai staccare l'alimentazione a caldo.
+
+--------------------------------------------------------------------------------
+[ FASE 01 ] BLINDATURA SSH, FIREWALL UFW E PROTEZIONE LOG SD
+--------------------------------------------------------------------------------
+# 1. [Sul tuo PC] Genera chiave Ed25519 e copiala sul Pi
+ssh-keygen -t ed25519 -C "operatore@monolite"
+ssh-copy-id operatore@monolite.local
+
+# 2. [Sul Pi - APRI UN SECONDO TERMINALE PER TESTARE LA CHIAVE PRIMA DI PROCEDERE!]
+ssh operatore@monolite.local
+sudo nano /etc/ssh/sshd_config
+# -> Imposta: PasswordAuthentication no
+sudo systemctl restart ssh
+
+# 3. Attiva il firewall UFW (solo porta 22 aperta)
+sudo apt update && sudo apt upgrade -y
+sudo apt install ufw -y
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+sudo ufw allow 22/tcp
+sudo ufw enable
+
+# 4. Limita i log di sistema per preservare la scheda MicroSD
+sudo mkdir -p /etc/systemd/journald.conf.d
+echo -e "[Journal]\nSystemMaxUse=50M" | sudo tee /etc/systemd/journald.conf.d/size.conf
+sudo systemctl restart systemd-journald
+
+--------------------------------------------------------------------------------
+[ FASE 02 ] DOCKER CLI, LIMITE LOG E SENTINELLA IN PYTHON PURO
+--------------------------------------------------------------------------------
+# 1. Installa Docker e imposta rotazione automatica dei log
+sudo apt install docker.io -y
+sudo usermod -aG docker $USER
+echo '{"log-driver":"json-file","log-opts":{"max-size":"10m","max-file":"3"}}' | sudo tee /etc/docker/daemon.json
+sudo systemctl restart docker
+# (Digita 'exit' e rientra in SSH per applicare i permessi del gruppo docker)
+
+# 2. Crea la workspace e lo script Python puro (zero dipendenze esterne)
+mkdir -p ~/sentinella && cd ~/sentinella
+cat << 'EOF' > monitor.py
+import http.server, socketserver, os
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain; charset=utf-8")
+        self.end_headers()
+        with open("/proc/uptime") as f:
+            mins = int(float(f.read().split()[0]) // 60)
+        ifaces = os.listdir("/sys/class/net")
+        report = f"=== MONOLITE-5 TELEMETRY ===\nUptime: {mins} minuti\nInterfacce viste dal container: {', '.join(ifaces)}\n"
+        self.wfile.write(report.encode("utf-8"))
+
+with socketserver.TCPServer(("", 8000), Handler) as httpd:
+    httpd.serve_forever()
+EOF
+
+# 3. Crea Dockerfile, compila e avvia legato SOLO a 127.0.0.1 (non scavalca UFW!)
+cat << 'EOF' > Dockerfile
+FROM python:3.11-slim
+WORKDIR /app
+COPY monitor.py .
+EXPOSE 8000
+CMD ["python3", "monitor.py"]
+EOF
+
+docker build -t mia-sentinella .
+docker run -d -p 127.0.0.1:8080:8000 --name nodo-sentinella mia-sentinella
+
+# 4. [Sul tuo PC] Apri un tunnel SSH per visualizzare la Sentinella su http://localhost:8080
+ssh -L 8080:127.0.0.1:8080 operatore@monolite.local
+
+--------------------------------------------------------------------------------
+[ FASE 03 ] SCUDO DNS PERIMETRALE (ADGUARD) E OSINT (SHERLOCK ARM64)
+--------------------------------------------------------------------------------
+# 1. Verifica che la porta 53 sia libera
+sudo ss -tulpn | grep :53
+
+# 2. Avvia AdGuard Home (porta 3000 confinata in locale, DNS 53 attivo in LAN)
+mkdir -p ~/adguard/work ~/adguard/conf
+docker run -d --name adguardhome --restart unless-stopped \
+  -v ~/adguard/work:/opt/adguardhome/work \
+  -v ~/adguard/conf:/opt/adguardhome/conf \
+  -p 53:53/tcp -p 53:53/udp -p 127.0.0.1:3000:3000/tcp \
+  adguard/adguardhome
+
+# -> Apri tunnel SSH: ssh -L 3000:127.0.0.1:3000 operatore@monolite.local
+# -> Nel wizard su http://localhost:3000 imposta la porta web su 3000 (NON 80!)
+# -> Imposta conservazione log query a 24 ore per salvaguardare la SD.
+
+# 3. Compila Sherlock nativamente per ARM64 ed esegui una scansione effimera
+sudo apt install git -y
+git clone https://github.com/sherlock-project/sherlock.git ~/sherlock
+cd ~/sherlock && docker build -t mio-sherlock .
+docker run --rm -it mio-sherlock <INSERISCI_NICKNAME>
+
+--------------------------------------------------------------------------------
+[ FASE 04 ] IL CAVEAU CRIPTATO (FILE LUKS2 + PROTEZIONE MOUNT + CLOUD)
+--------------------------------------------------------------------------------
+# 1. Alloca un file-contenitore da 65 GB e cifralo con LUKS2 (AES-256 XTS 512-bit)
+sudo apt install cryptsetup -y
+sudo truncate -s 65G /opt/caveau.img
+sudo cryptsetup luksFormat --type luks2 --cipher aes-xts-plain64 --key-size 512 /opt/caveau.img
+
+# 2. Esporta il backup dell'header LUKS (COPIA QUESTO FILE SUL TUO PC!)
+sudo cryptsetup luksHeaderBackup /opt/caveau.img --header-backup-file ~/header_caveau.bak
+sudo chown operatore:operatore ~/header_caveau.bak
+
+# 3. Apri il caveau, formattalo e blinda il punto di mount con chattr +i
+sudo cryptsetup open /opt/caveau.img caveau
+sudo mkfs.ext4 /dev/mapper/caveau
+sudo mkdir -p /mnt/caveau
+sudo chattr +i /mnt/caveau
+sudo mount /dev/mapper/caveau /mnt/caveau
+sudo chown -R operatore:operatore /mnt/caveau
+
+# 4. Avvia FileBrowser dentro il caveau (SENZA --restart unless-stopped!)
+mkdir -p /mnt/caveau/cloud_files /mnt/caveau/cloud_config
+touch /mnt/caveau/cloud_config/database.db
+docker run -d --name caveau-cloud \
+  -v /mnt/caveau/cloud_files:/srv \
+  -v /mnt/caveau/cloud_config/database.db:/database.db \
+  -p 127.0.0.1:8081:80 \
+  filebrowser/filebrowser
+# -> Accedi via tunnel SSH (-L 8081:127.0.0.1:8081) con admin/admin e CAMBIA SUBITO PASSWORD!
+
+# 5. Crea lo script di sblocco sicuro dopo ogni riavvio (~/apri-caveau.sh)
+cat << 'EOF' > ~/apri-caveau.sh
+#!/bin/bash
+sudo cryptsetup open /opt/caveau.img caveau
+sudo mount /dev/mapper/caveau /mnt/caveau
+docker start caveau-cloud ollama open-webui caddy-proxy 2>/dev/null
+echo "[OK] Caveau sbloccato e servizi avviati."
+EOF
+chmod +x ~/apri-caveau.sh
+
+--------------------------------------------------------------------------------
+[ FASE 05 ] COSCIENZA NEURALE BLINDATA (AI LOCALE + SIGILLO RETE + HTTPS)
+--------------------------------------------------------------------------------
+# 1. Crea la rete interna e le directory cifrate dentro il caveau
+docker network create rete-ai
+mkdir -p /mnt/caveau/ollama /mnt/caveau/webui_data ~/caddy/data ~/caddy/config
+
+# 2. Avvia Ollama, Open WebUI e Caddy nella stessa rete
+docker run -d --name ollama --network rete-ai \
+  -v /mnt/caveau/ollama:/root/.ollama \
+  ollama/ollama
+
+docker run -d --name open-webui --network rete-ai \
+  -v /mnt/caveau/webui_data:/app/backend/data \
+  -e OLLAMA_BASE_URL=http://ollama:11434 \
+  ghcr.io/open-webui/open-webui:main
+
+cat << 'EOF' > ~/caddy/Caddyfile
+monolite.lan {
+    tls internal
+    reverse_proxy open-webui:8080
+}
+EOF
+
+docker run -d --name caddy-proxy --network rete-ai \
+  -p 443:443 \
+  -v ~/caddy/Caddyfile:/etc/caddy/Caddyfile \
+  -v ~/caddy/data:/data \
+  -v ~/caddy/config:/config \
+  caddy:alpine
+
+# 3. RIFORNIMENTO: Scarica il modello compatto 3B (fluido su 8GB RAM e SD)
+docker exec -it ollama ollama pull qwen2.5:3b
+
+# 4. SIGILLO: Recidi il collegamento esterno verso Internet dei container AI!
+docker network disconnect bridge ollama
+docker network disconnect bridge open-webui
+
+# 5. Copia il certificato radice di Caddy per installarlo sul tuo PC (lucchetto HTTPS)
+cp ~/caddy/data/caddy/pki/authorities/local/root.crt ~/monolite_root.crt
+
+# [TEST FINALE DI ISOLAMENTO]: Verifica che Python dentro Open WebUI non raggiunga Internet:
+docker exec open-webui python3 -c "import urllib.request; urllib.request.urlopen('https://1.1.1.1', timeout=3)"
+# (Deve restituire errore di rete -> Isolamento totale confermato!)
+
+================================================================================
+  [ EOF // FINE TRASMISSIONE - HACK THE PLANET! ]
+================================================================================
