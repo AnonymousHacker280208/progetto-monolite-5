@@ -16,12 +16,11 @@ sudo cryptsetup luksFormat --type luks2 --cipher aes-xts-plain64 --key-size 512 
   ```
 
 ### 2. Formattazione e Protezione del Punto di Mount
-Apri il caveau, formattalo e monta la cartella. Applicheremo anche l'attributo immutabile (`chattr +i`) alla cartella `/mnt/caveau` quando è smontata: così, se per errore avviassi il cloud a caveau chiuso, il sistema bloccherà la scrittura invece di salvare file in chiaro sulla SD!
+Apri il caveau, formattalo e monta la cartella. Per evitare di avviare per errore i container quando il volume cifrato è chiuso, useremo lo script `apri-caveau.sh` (nel cheatsheet) che verifica con `mountpoint -q` che il disco sia effettivamente montato prima di accendere i servizi:
 ```bash
 sudo cryptsetup open /opt/caveau.img caveau
 sudo mkfs.ext4 /dev/mapper/caveau
 sudo mkdir -p /mnt/caveau
-sudo chattr +i /mnt/caveau
 sudo mount /dev/mapper/caveau /mnt/caveau
 sudo chown -R operatore:operatore /mnt/caveau
 ```
@@ -40,16 +39,16 @@ Avvia i tre container collegati alla rete `rete-ai` (tutti i volumi puntano dent
 ```bash
 docker exec -it ollama ollama pull qwen2.5:3b
 ```
-*(Se vuoi provare la sfida avanzata con un modello più grande, puoi scaricare `qwen2.5:7b`, ma sarà più lento).*
+*(Nota: l'estrazione dell'immagine di Open WebUI su MicroSD richiede 5-8 minuti, attendi con pazienza. Se poi vuoi provare una sfida avanzata, puoi scaricare `qwen2.5:7b`, ma sarà più lento).*
 
 ### 2. Il Sigillo (Taglio di Internet)
-Una volta scaricato il modello, recidi il collegamento esterno del container AI:
+Una volta scaricato il modello, recidi il collegamento esterno dei container AI:
 ```bash
-docker network disconnect bridge open-webui
 docker network disconnect bridge ollama
+docker network disconnect bridge open-webui
 ```
-Configura su **AdGuard Home** (Filtri -> Riscritture DNS) il dominio `monolite.lan` puntato all'IP del Raspberry Pi, e installa sul tuo PC il certificato radice di Caddy (`root.crt`) per navigare su `https://monolite.lan` senza avvisi del browser.
+Configura su **AdGuard Home** (Filtri -> Riscritture DNS) il dominio `monolite.lan` puntato all'IP del Raspberry Pi, e installa sul tuo PC il certificato radice di Caddy (`monolite_root.crt`) per navigare su `https://monolite.lan` senza avvisi del browser.
 
 ### Se vedi altro / Risoluzione problemi
-* **Errore "Read-only file system" o "Permission denied" su `/mnt/caveau`:** Significa che il caveau LUKS2 è chiuso e il blocco `chattr +i` ti sta proteggendo! Sblocca prima il file con `sudo cryptsetup open /opt/caveau.img caveau && sudo mount /dev/mapper/caveau /mnt/caveau`.
-* **Test di isolamento:** Non usare `ping` dentro i container (spesso non è installato). Usa il comando Python indicato nel `cheatsheet.txt` per verificare che la rete esterna dia errore.
+* **`apri-caveau.sh` restituisce `[ERRORE] Caveau non montato`:** Significa che hai sbagliato la passphrase di LUKS2; rilancia lo script e ridigitala con attenzione.
+* **Test di isolamento:** Non usare `ping` dentro i container (spesso non è installato). Usa il comando `curl` dentro Open WebUI indicato nel `cheatsheet.txt` per verificare che la rete esterna dia errore di connessione.
