@@ -120,11 +120,10 @@ sudo cryptsetup luksFormat --type luks2 --cipher aes-xts-plain64 --key-size 512 
 sudo cryptsetup luksHeaderBackup /opt/caveau.img --header-backup-file ~/header_caveau.bak
 sudo chown operatore:operatore ~/header_caveau.bak
 
-# 3. Apri il caveau, formattalo e blinda il punto di mount con chattr +i
+# 3. Apri il caveau, formattalo e montalo su /mnt/caveau
 sudo cryptsetup open /opt/caveau.img caveau
 sudo mkfs.ext4 /dev/mapper/caveau
 sudo mkdir -p /mnt/caveau
-sudo chattr +i /mnt/caveau
 sudo mount /dev/mapper/caveau /mnt/caveau
 sudo chown -R operatore:operatore /mnt/caveau
 
@@ -138,13 +137,18 @@ docker run -d --name caveau-cloud \
   filebrowser/filebrowser
 # -> Accedi via tunnel SSH (-L 8081:127.0.0.1:8081) con admin/admin e CAMBIA SUBITO PASSWORD!
 
-# 5. Crea lo script di sblocco sicuro dopo ogni riavvio (~/apri-caveau.sh)
+# 5. Crea lo script di sblocco sicuro con controllo mountpoint (~/apri-caveau.sh)
 cat << 'EOF' > ~/apri-caveau.sh
 #!/bin/bash
 sudo cryptsetup open /opt/caveau.img caveau
 sudo mount /dev/mapper/caveau /mnt/caveau
-docker start caveau-cloud ollama open-webui caddy-proxy 2>/dev/null
-echo "[OK] Caveau sbloccato e servizi avviati."
+if mountpoint -q /mnt/caveau; then
+    docker start caveau-cloud ollama open-webui caddy-proxy 2>/dev/null
+    echo "[OK] Caveau verificato e servizi avviati."
+else
+    echo "[ERRORE] Caveau non montato! Avvio container annullato per sicurezza."
+    exit 1
+fi
 EOF
 chmod +x ~/apri-caveau.sh
 
@@ -156,6 +160,7 @@ docker network create rete-ai
 mkdir -p /mnt/caveau/ollama /mnt/caveau/webui_data ~/caddy/data ~/caddy/config
 
 # 2. Avvia Ollama, Open WebUI e Caddy nella stessa rete
+# (NOTA: Il download e l'estrazione di open-webui richiedono 5-8 minuti su SD: attendi!)
 docker run -d --name ollama --network rete-ai \
   -v /mnt/caveau/ollama:/root/.ollama \
   ollama/ollama
@@ -172,6 +177,7 @@ monolite.lan {
 }
 EOF
 
+sudo ufw allow 443/tcp
 docker run -d --name caddy-proxy --network rete-ai \
   -p 443:443 \
   -v ~/caddy/Caddyfile:/etc/caddy/Caddyfile \
@@ -189,9 +195,9 @@ docker network disconnect bridge open-webui
 # 5. Copia il certificato radice di Caddy per installarlo sul tuo PC (lucchetto HTTPS)
 cp ~/caddy/data/caddy/pki/authorities/local/root.crt ~/monolite_root.crt
 
-# [TEST FINALE DI ISOLAMENTO]: Verifica che Python dentro Open WebUI non raggiunga Internet:
-docker exec open-webui python3 -c "import urllib.request; urllib.request.urlopen('https://1.1.1.1', timeout=3)"
-# (Deve restituire errore di rete -> Isolamento totale confermato!)
+# [TEST FINALE DI ISOLAMENTO]: Verifica che Open WebUI non raggiunga Internet:
+docker exec open-webui curl -sI --connect-timeout 3 https://1.1.1.1
+# (Deve restituire errore di connessione -> Isolamento totale confermato!)
 
 ================================================================================
   [ EOF // FINE TRASMISSIONE - HACK THE PLANET! ]
